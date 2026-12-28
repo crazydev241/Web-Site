@@ -1,0 +1,42 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import argon2 from 'argon2';
+process.env.HMAC_KEY = 'k'.repeat(40);
+process.env.DATA_DIR = await fs.mkdtemp(path.join(os.tmpdir(), 'cc-'));
+process.env.TRUST_PROXY = '1';
+const { createApp } = await import('../app.js');
+const { update } = await import('../store.js');
+
+test('parcours complet', async t => {
+  const srv = createApp().listen(0); t.after(() => srv.close());
+  const base = `http://127.0.0.1:${srv.address().port}/api`;
+  let ip = 0;
+  const call = (u, method, body, headers = {}) => fetch(base + u, { method, body: body && JSON.stringify(body), headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': `10.0.0.${++ip}`, ...headers } });
+  const send = (name, phone) => call('/submit', 'POST', { name, phone, consent: true });
+  // formats équivalents, envois concurrents
+  const res = await Promise.all([send('Queen Bella', '+241 74 12 34 56'), send('Ma chérie', '0024174123456'), send('Bella', '+241-74-12-34-56'), send('Bella', '+33612345678')]);
+  assert.deepEqual(res.map(r => r.status), [201, 201, 201, 201]);
+  assert.equal((await call('/admin/stats', 'GET')).status, 401);
+  assert.equal((await call('/submit', 'POST', {}, { Origin: 'https://evil.example' })).status, 403);
+  await update(db => { db.admin = null; });
+  const hash = await argon2.hash('motdepasse-test'); await update(db => { db.admin = { user: 'a', hash }; });
+  const login = await call('/login', 'POST', { user: 'a', password: 'motdepasse-test' });
+  const Cookie = login.headers.get('set-cookie').split(';')[0];
+  const s = await (await call('/admin/stats', 'GET', null, { Cookie })).json();
+  assert.equal(s.total, 4); assert.equal(s.distinct, 2);
+  assert.equal(s.groups[0].occurrences, 3); assert.equal(s.groups[0].names, 3);
+  const raw = await fs.readFile(path.join(process.env.DATA_DIR, 'data.json'), 'utf8');
+  assert.doesNotMatch(raw, /74123456|bella/i);
+  assert.equal((await call('/admin/settings', 'PUT', { name: 'X', color: 'rouge', active: true }, { Cookie })).status, 400);
+  assert.equal((await call('/admin/settings', 'PUT', { name: 'X', color: '#112233', active: false }, { Cookie })).status, 200);
+  assert.equal((await send('Z', '+33612345679')).status, 403);
+  await call('/admin/settings', 'PUT', { name: 'X', color: '#112233', active: true }, { Cookie });
+  assert.equal((await call('/submit', 'POST', { name: 'Local', phone: '074 12 34 56', country: 'GA', consent: true })).status, 201);
+  assert.equal((await (await call('/admin/stats', 'GET', null, { Cookie })).json()).groups[0].occurrences, 4);
+  assert.equal((await fetch(base + '/rien')).status, 404);
+  await call('/admin/profile/' + s.groups[0].id, 'DELETE', {}, { Cookie });
+  assert.equal((await (await call('/public', 'GET')).json()).total, 1);
+});
